@@ -1,0 +1,213 @@
+package VNNet.VNNet.service;
+
+import VNNet.VNNet.dto.response.AuthenticationResponse;
+import VNNet.VNNet.dto.response.UserCheckResponse;
+import VNNet.VNNet.exception.AppException;
+import VNNet.VNNet.exception.ErrorCode;
+import VNNet.VNNet.model.User;
+import VNNet.VNNet.repository.UserRepository;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.security.core.userdetails.UserDetails;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.stereotype.Service;
+
+import java.util.Optional;
+
+@Service
+public class UserService {
+    private static final Logger logger = LoggerFactory.getLogger(UserService.class);
+
+    @Autowired
+    private UserRepository userRepository;
+    @Autowired
+    private PasswordEncoder passwordEncoder;
+    @Autowired
+    private JwtService jwtService;
+
+    public AuthenticationResponse login(String phoneNumber, String password) {
+        User user = userRepository.findByPhoneNumber(phoneNumber)
+                .orElseThrow(() -> new AppException(
+                        ErrorCode.AUTH_INVALID_CREDENTIALS,
+                        "Phone number or password is incorrect"
+                ));
+
+        if (!passwordEncoder.matches(password, user.getPassword())) {
+            throw new AppException(
+                    ErrorCode.AUTH_INVALID_CREDENTIALS,
+                    "Phone number or password is incorrect"
+            );
+        }
+
+        UserDetails userDetails = org.springframework.security.core.userdetails.User
+                .withUsername(user.getPhoneNumber())
+                .password(user.getPassword())
+                .authorities(user.getRole())
+                .build();
+
+        String jwtToken = jwtService.generateToken(userDetails);
+
+        return AuthenticationResponse.builder()
+                .token(jwtToken)
+                .userId(user.getUserId())
+                .role(user.getRole())
+                .name(user.getName())
+                .teacherId(user.getTeacherId())
+                .build();
+    }
+
+    public User registerUser(String phoneNumber, String password, String email, String name, String address, String role) {
+        logger.debug("Processing user registration for phone number: {}", phoneNumber);
+
+        if (phoneNumber == null || phoneNumber.trim().isEmpty()) {
+            throw new AppException(ErrorCode.COMMON_BAD_REQUEST, "Phone number is required");
+        }
+        if (password == null || password.trim().isEmpty()) {
+            throw new AppException(ErrorCode.COMMON_BAD_REQUEST, "Password is required");
+        }
+        if (userRepository.findByPhoneNumber(phoneNumber).isPresent()) {
+            logger.warn("User already exists with phone number: {}", phoneNumber);
+            throw new AppException(ErrorCode.COMMON_BAD_REQUEST, "Phone number already registered");
+        }
+        if (!isValidRole(role)) {
+            throw new AppException(ErrorCode.COMMON_BAD_REQUEST, "Invalid role. Must be one of: parent, teacher, admin");
+        }
+
+        User user = new User();
+        user.setPhoneNumber(phoneNumber);
+        user.setPassword(passwordEncoder.encode(password));
+        user.setEmail(email);
+        user.setName(name);
+        user.setAddress(address);
+        user.setRole(role);
+
+        user = userRepository.save(user);
+
+        if ("teacher".equals(role)) {
+            user.setTeacherId(user.getUserId());
+            user = userRepository.save(user);
+        }
+
+        logger.info("User registered successfully with phone number: {} and role: {}", phoneNumber, role);
+        return user;
+    }
+
+    private boolean isValidRole(String role) {
+        return "parent".equals(role) || "teacher".equals(role) || "admin".equals(role);
+    }
+
+    public AuthenticationResponse changePassword(String phoneNumber, String oldPassword, String newPassword, String confirmPassword) {
+        logger.debug("Processing password change for phone number: {}", phoneNumber);
+
+        if (newPassword == null || newPassword.trim().isEmpty()) {
+            throw new AppException(ErrorCode.COMMON_BAD_REQUEST, "New password is required");
+        }
+        if (!newPassword.equals(confirmPassword)) {
+            throw new AppException(ErrorCode.COMMON_BAD_REQUEST, "New password and confirm password do not match");
+        }
+
+        User user = userRepository.findByPhoneNumber(phoneNumber)
+                .orElseThrow(() -> new AppException(ErrorCode.USER_NOT_FOUND, "User not found with phone number: " + phoneNumber));
+
+        if (!passwordEncoder.matches(oldPassword, user.getPassword())) {
+            throw new AppException(ErrorCode.AUTH_INVALID_CREDENTIALS, "Current password is incorrect");
+        }
+        if (passwordEncoder.matches(newPassword, user.getPassword())) {
+            throw new AppException(ErrorCode.COMMON_BAD_REQUEST, "New password must be different from current password");
+        }
+        if (newPassword.length() < 8) {
+            throw new AppException(ErrorCode.COMMON_BAD_REQUEST, "Password must be at least 8 characters long");
+        }
+
+        user.setPassword(passwordEncoder.encode(newPassword));
+        userRepository.save(user);
+
+        UserDetails userDetails = org.springframework.security.core.userdetails.User
+                .withUsername(user.getPhoneNumber())
+                .password(user.getPassword())
+                .authorities(user.getRole())
+                .build();
+
+        String jwtToken = jwtService.generateToken(userDetails);
+
+        logger.info("Password successfully changed for user with phone number: {}", phoneNumber);
+
+        return AuthenticationResponse.builder()
+                .token(jwtToken)
+                .userId(user.getUserId())
+                .role(user.getRole())
+                .name(user.getName())
+                .build();
+    }
+
+    public User updateUser(Long userId, String phoneNumber, String email, String name, String address, String role) {
+        logger.debug("Admin updating user info for userId: {}", userId);
+
+        User user = userRepository.findById(userId)
+                .orElseThrow(() -> new AppException(ErrorCode.USER_NOT_FOUND, "User not found with id: " + userId));
+
+        if (phoneNumber != null && !phoneNumber.trim().isEmpty()) {
+            userRepository.findByPhoneNumber(phoneNumber)
+                    .filter(existingUser -> !existingUser.getUserId().equals(userId))
+                    .ifPresent(existingUser -> {
+                        throw new AppException(ErrorCode.COMMON_BAD_REQUEST, "Phone number already in use by another user");
+                    });
+            user.setPhoneNumber(phoneNumber);
+        }
+
+        if (email != null && !email.trim().isEmpty()) {
+            userRepository.findByEmail(email)
+                    .filter(existingUser -> !existingUser.getUserId().equals(userId))
+                    .ifPresent(existingUser -> {
+                        throw new AppException(ErrorCode.COMMON_BAD_REQUEST, "Email already in use by another user");
+                    });
+            user.setEmail(email);
+        }
+
+        if (name != null && !name.trim().isEmpty()) {
+            user.setName(name);
+        }
+        if (address != null && !address.trim().isEmpty()) {
+            user.setAddress(address);
+        }
+        if (role != null && isValidRole(role)) {
+            user.setRole(role);
+        } else if (role != null) {
+            throw new AppException(ErrorCode.COMMON_BAD_REQUEST, "Invalid role. Must be one of: parent, teacher, admin");
+        }
+
+        logger.info("User info updated for userId: {}", userId);
+        return userRepository.save(user);
+    }
+
+    public void deleteUser(Long userId) {
+        logger.debug("Deleting user with userId: {}", userId);
+
+        User user = userRepository.findById(userId)
+                .orElseThrow(() -> new AppException(ErrorCode.USER_NOT_FOUND, "User not found with id: " + userId));
+
+        userRepository.delete(user);
+        logger.info("User with userId: {} deleted successfully", userId);
+    }
+
+    public UserCheckResponse findUserByPhoneNumber(String phoneNumber){
+        Optional<User> user = userRepository.findByPhoneNumber(phoneNumber);
+        if(user.isPresent()){
+            return new UserCheckResponse(user.get().getUserId(), user.get().getEmail(), user.get().getPhoneNumber());
+        }
+        return null;
+    }
+
+    public boolean updatePassword(Long userId, String newPassword){
+        User user = userRepository.findById(userId)
+                .orElse(null);
+        if(user != null){
+            user.setPassword(passwordEncoder.encode(newPassword));
+            userRepository.save(user);
+            return true;
+        }
+        return false;
+    }
+}
